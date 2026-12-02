@@ -48,11 +48,41 @@ enum Tone {
     Bad,
 }
 
+/// The crosshair being edited replaces by something else (a preset, the game's, an import…).
+struct Replace {
+    cur: Crosshair,
+    /// What "unchanged" means afterwards: set for things that exist on their own (a preset, the game's file),
+    /// left alone for imports and defaults, which stay unsaved until saved.
+    baseline: Option<Crosshair>,
+    /// "the preset 'X'": shown when unsaved changes are about to be replaced.
+    what: String,
+    message: String,
+    tone: Tone,
+    /// Came from the import box (it is cleared once the import really happens).
+    from_import: bool,
+}
+
+/// An action waiting for the user to decide what happens to their unsaved changes.
+enum Pending {
+    Replace(Replace),
+    Quit,
+}
+
+/// Unsaved changes: the crosshair differs from what was last loaded or saved.
+fn is_dirty(cur: &Crosshair, baseline: &Crosshair) -> bool {
+    cur.name != baseline.name || cur.values != baseline.values
+}
+
 /// Where a background download leaves its answer.
 type FetchSlot = Arc<Mutex<Option<Result<Crosshair, String>>>>;
 
 pub struct App {
     cur: Crosshair,
+    /// The crosshair as last loaded from the game or a preset, or saved or applied: "no unsaved changes".
+    baseline: Crosshair,
+    pending: Option<Pending>,
+    shown_dirty: bool,
+    quit_ok: bool,
     presets: Vec<Crosshair>,
     backups: Vec<Backup>,
     save_path: PathBuf,
@@ -126,7 +156,11 @@ impl App {
             Err(e) => (Crosshair::defaults(), (e, Tone::Bad)),
         };
         App {
+            baseline: cur.clone(),
             cur,
+            pending: None,
+            shown_dirty: false,
+            quit_ok: false,
             presets: store::list_presets(),
             backups: store::list_backups(),
             save_path,
@@ -154,6 +188,33 @@ impl App {
         }
     }
 
+    fn dirty(&self) -> bool {
+        is_dirty(&self.cur, &self.baseline)
+    }
+
+    /// Swaps the crosshair being edited, asking first when that would throw away unsaved changes.
+    fn replace_with(&mut self, r: Replace) {
+        if self.dirty() {
+            self.pending = Some(Pending::Replace(r));
+        } else {
+            self.commit(r);
+        }
+    }
+
+    fn commit(&mut self, r: Replace) {
+        self.cur = r.cur;
+        if let Some(b) = r.baseline {
+            self.baseline = b;
+        }
+        if r.from_import {
+            self.import_text.clear();
+            self.show_import = false;
+        }
+        if !r.message.is_empty() {
+            self.say(r.tone, r.message);
+        }
+    }
+
     /// Applies the answer of a finished download, if there is one.
     fn poll_fetch(&mut self) {
         let Some(slot) = &self.fetch else { return };
@@ -161,15 +222,14 @@ impl App {
         if let Some(result) = done {
             self.fetch = None;
             match result {
-                Ok(c) => {
-                    self.say(
-                        Tone::Good,
-                        format!("Imported '{}'. Save it to keep it.", c.name),
-                    );
-                    self.cur = c;
-                    self.import_text.clear();
-                    self.show_import = false;
-                }
+                Ok(c) => self.replace_with(Replace {
+                    message: format!("Imported '{}'. Save it to keep it.", c.name),
+                    cur: c,
+                    baseline: None,
+                    what: "the downloaded crosshair".into(),
+                    tone: Tone::Good,
+                    from_import: true,
+                }),
                 Err(e) => self.say(Tone::Bad, e),
             }
         }
@@ -205,10 +265,14 @@ impl App {
 
     fn load_from_game(&mut self) {
         match store::read_current(&self.save_path) {
-            Ok(c) => {
-                self.cur = c;
-                self.say(Tone::Info, "Loaded your current in-game crosshair.");
-            }
+            Ok(c) => self.replace_with(Replace {
+                baseline: Some(c.clone()),
+                cur: c,
+                what: "your current in-game crosshair".into(),
+                message: "Loaded your current in-game crosshair.".into(),
+                tone: Tone::Info,
+                from_import: false,
+            }),
             Err(e) => self.say(Tone::Bad, e),
         }
     }
@@ -223,6 +287,7 @@ impl App {
         match store::save_preset(&self.cur) {
             Ok(()) => {
                 self.presets = store::list_presets();
+                self.baseline = self.cur.clone();
                 self.say(Tone::Good, format!("Saved '{name}'."));
             }
             Err(e) => self.say(Tone::Bad, format!("Couldn't save: {e}")),
@@ -233,6 +298,7 @@ impl App {
         match store::apply(&self.save_path, &self.cur) {
             Ok(a) => {
                 self.backups = store::list_backups();
+                self.baseline = self.cur.clone(); // what is in the game now: nothing left to apply
                 let n = a.changed;
                 let bk = a
                     .backup
@@ -295,14 +361,22 @@ impl App {
                 self.load_from_game();
             }
             if ui.button("Defaults").clicked() {
-                let name = self.cur.name.clone();
-                self.cur = Crosshair::defaults();
-                self.cur.name = name;
+                let mut c = Crosshair::defaults();
+                c.name = self.cur.name.clone();
+                self.replace_with(Replace {
+                    cur: c,
+                    baseline: None,
+                    what: "the game's defaults".into(),
+                    message: String::new(),
+                    tone: Tone::Info,
+                    from_import: false,
+                });
             }
         });
         ui.separator();
         let mut pick = None;
         let mut delete = None;
+        let dirty = self.dirty();
         egui::ScrollArea::vertical()
             .id_salt("presets")
             .max_height(190.0)
@@ -318,7 +392,12 @@ impl App {
                 for (i, p) in self.presets.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let on = self.cur.name == p.name;
-                        if ui.selectable_label(on, &p.name).clicked() {
+                        let label = if on && dirty {
+                            format!("{} ●", p.name)
+                        } else {
+                            p.name.clone()
+                        };
+                        if ui.selectable_label(on, label).clicked() {
                             pick = Some(i);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -334,14 +413,28 @@ impl App {
                 }
             });
         if let Some(i) = pick {
-            self.cur = self.presets[i].clone();
+            let c = self.presets[i].clone();
+            self.replace_with(Replace {
+                what: format!("the preset '{}'", c.name),
+                baseline: Some(c.clone()),
+                cur: c,
+                message: String::new(),
+                tone: Tone::Info,
+                from_import: false,
+            });
         }
         if let Some(i) = delete {
             store::delete_preset(&self.presets[i].name);
             self.presets = store::list_presets();
         }
         ui.separator();
-        ui.label("Name");
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            if dirty {
+                ui.label(RichText::new("● Unsaved changes").color(WARN).small())
+                    .on_hover_text("This crosshair differs from the preset or game file it was loaded from");
+            }
+        });
         ui.add(egui::TextEdit::singleline(&mut self.cur.name).desired_width(f32::INFINITY));
         ui.horizontal_wrapped(|ui| {
             if ui.button("Save preset").clicked() {
@@ -400,15 +493,14 @@ impl App {
                     self.start_fetch(ui.ctx(), id);
                 } else {
                     match Crosshair::from_share_code(&self.import_text) {
-                        Ok(c) => {
-                            self.say(
-                                Tone::Good,
-                                format!("Imported '{}'. Save it to keep it.", c.name),
-                            );
-                            self.cur = c;
-                            self.import_text.clear();
-                            self.show_import = false;
-                        }
+                        Ok(c) => self.replace_with(Replace {
+                            message: format!("Imported '{}'. Save it to keep it.", c.name),
+                            cur: c,
+                            baseline: None,
+                            what: "the imported crosshair".into(),
+                            tone: Tone::Good,
+                            from_import: true,
+                        }),
                         Err(e) => self.say(Tone::Bad, e),
                     }
                 }
@@ -731,10 +823,85 @@ impl App {
     }
 }
 
+impl App {
+    /// A star in the window title while there are unsaved changes.
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let d = self.dirty();
+        if d != self.shown_dirty {
+            self.shown_dirty = d;
+            let title = if d { "Finals Crosshair *" } else { "Finals Crosshair" };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && d && !self.quit_ok && self.pending.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending = Some(Pending::Quit);
+        }
+    }
+
+    /// "You have unsaved changes": keep editing, save first (when the crosshair has a name), or go ahead.
+    fn pending_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.pending else { return };
+        let (question, go) = match p {
+            Pending::Replace(r) => (format!("Replace your unsaved changes with {}?", r.what), "Discard changes"),
+            Pending::Quit => ("Close with unsaved changes?".to_string(), "Close anyway"),
+        };
+        let name = self.cur.name.trim().to_string();
+        let can_save = !name.is_empty() && name != "Current in game";
+        // 0 = keep editing, 1 = save first then go ahead, 2 = go ahead
+        let mut choice = None;
+        egui::Window::new("Unsaved changes")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(question);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Keep editing").clicked() {
+                        choice = Some(0);
+                    }
+                    if can_save
+                        && ui
+                            .button(format!("Save '{name}' first"))
+                            .on_hover_text("Save this crosshair as a preset, then carry on")
+                            .clicked()
+                    {
+                        choice = Some(1);
+                    }
+                    if ui.button(RichText::new(go).color(WARN)).clicked() {
+                        choice = Some(2);
+                    }
+                });
+            });
+        let Some(choice) = choice else { return };
+        if choice == 0 {
+            self.pending = None;
+            return;
+        }
+        if choice == 1 {
+            self.save_preset();
+            if self.dirty() {
+                self.pending = None; // saving failed: the status line says why, and nothing is lost
+                return;
+            }
+        }
+        match self.pending.take() {
+            Some(Pending::Replace(r)) => self.commit(r),
+            Some(Pending::Quit) => {
+                self.quit_ok = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.sync_game();
         self.poll_fetch();
+        let ctx = ui.ctx().clone();
+        self.sync_title(&ctx);
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("bottom").show(ui, |ui| self.bottom_bar(ui));
         egui::Panel::left("presets")
@@ -746,6 +913,7 @@ impl eframe::App for App {
             .resizable(false)
             .show(ui, |ui| self.editor_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
+        self.pending_dialog(&ctx);
     }
 }
 
@@ -831,6 +999,66 @@ fn piece(ui: &mut Ui, c: &mut Crosshair, base: &str, shapes: &[&str], radius: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_changes_are_noticed_and_undone_by_putting_the_value_back() {
+        let base = Crosshair::defaults();
+        let mut c = base.clone();
+        assert!(!is_dirty(&c, &base));
+        c.set_float("GameplayOption.Crosshair.Center.Radius", 7.0);
+        assert!(is_dirty(&c, &base));
+        c.set_float("GameplayOption.Crosshair.Center.Radius", base.float("GameplayOption.Crosshair.Center.Radius"));
+        assert!(!is_dirty(&c, &base), "back to the original value is not a change");
+        c.name = "Renamed".into();
+        assert!(is_dirty(&c, &base), "a new name is unsaved too");
+    }
+
+    fn replacement(c: Crosshair, baseline: bool) -> Replace {
+        Replace {
+            baseline: baseline.then(|| c.clone()),
+            cur: c,
+            what: "something".into(),
+            message: "Done.".into(),
+            tone: Tone::Info,
+            from_import: false,
+        }
+    }
+
+    #[test]
+    fn replacing_unsaved_work_waits_for_an_answer() {
+        let mut app = App::new(&egui::Context::default());
+        let mut preset = Crosshair::defaults();
+        preset.name = "Preset".into();
+        app.cur = Crosshair::defaults();
+        app.baseline = app.cur.clone();
+
+        // nothing edited: the swap happens straight away and becomes the new "unchanged"
+        app.replace_with(replacement(preset.clone(), true));
+        assert!(app.pending.is_none() && app.cur.name == "Preset" && !app.dirty());
+
+        // an edit makes it dirty; a swap now is held back and the edit survives
+        app.cur.set_float("GameplayOption.Crosshair.Center.Radius", 9.0);
+        assert!(app.dirty());
+        let mut other = Crosshair::defaults();
+        other.name = "Other".into();
+        app.replace_with(replacement(other.clone(), true));
+        assert!(matches!(app.pending, Some(Pending::Replace(_))));
+        assert_eq!(app.cur.float("GameplayOption.Crosshair.Center.Radius"), 9.0);
+        assert_eq!(app.cur.name, "Preset");
+
+        // going ahead replaces it; the new crosshair is then clean
+        if let Some(Pending::Replace(r)) = app.pending.take() {
+            app.commit(r);
+        }
+        assert_eq!(app.cur.name, "Other");
+        assert!(!app.dirty());
+
+        // an import has no stored copy: it stays "unsaved" until saved
+        let mut imported = Crosshair::defaults();
+        imported.name = "Imported".into();
+        app.replace_with(replacement(imported, false));
+        assert!(app.dirty());
+    }
 
     #[test]
     fn preview_follows_the_edited_setting() {
