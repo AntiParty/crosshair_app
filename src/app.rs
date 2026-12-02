@@ -22,6 +22,26 @@ enum View {
     Scope,
 }
 
+/// What the preview should show while a setting is being edited, so a change is never made out of sight.
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Focus {
+    Crosshair,
+    Melee,
+    Scope,
+}
+
+impl Focus {
+    fn of_key(key: &str) -> Focus {
+        if key.starts_with("GameplayOption.Sights.") {
+            Focus::Scope
+        } else if key.starts_with("GameplayOption.Crosshair.Melee") {
+            Focus::Melee
+        } else {
+            Focus::Crosshair
+        }
+    }
+}
+
 enum Tone {
     Info,
     Good,
@@ -419,11 +439,13 @@ impl App {
     }
 
     fn editor_panel(&mut self, ui: &mut Ui) {
+        let before = self.cur.values.clone();
+        let mut opened = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let c = &mut self.cur;
-                section(ui, "Center", true, |ui| {
+                if section(ui, "Center", true, |ui| {
                     piece(
                         ui,
                         c,
@@ -432,8 +454,10 @@ impl App {
                         true,
                         false,
                     );
-                });
-                section(ui, "Moving reticle (spreads when you shoot)", true, |ui| {
+                }) {
+                    opened = Some(Focus::Crosshair);
+                }
+                if section(ui, "Moving reticle (spreads when you shoot)", true, |ui| {
                     piece(
                         ui,
                         c,
@@ -442,8 +466,10 @@ impl App {
                         false,
                         true,
                     );
-                });
-                section(ui, "Fixed reticle", false, |ui| {
+                }) {
+                    opened = Some(Focus::Crosshair);
+                }
+                if section(ui, "Fixed reticle", false, |ui| {
                     piece(
                         ui,
                         c,
@@ -458,8 +484,10 @@ impl App {
                         "GameplayOption.Crosshair.StaticReticle.InnerOffset",
                         "Gap from center",
                     );
-                });
-                section(ui, "Melee", false, |ui| {
+                }) {
+                    opened = Some(Focus::Crosshair);
+                }
+                if section(ui, "Melee", false, |ui| {
                     choice(
                         ui,
                         c,
@@ -481,8 +509,10 @@ impl App {
                         "GameplayOption.Crosshair.MeleeInWorldCrosshair",
                         "Show in the world",
                     );
-                });
-                section(ui, "Scope sight", false, |ui| {
+                }) {
+                    opened = Some(Focus::Melee);
+                }
+                if section(ui, "Scope sight", false, |ui| {
                     flag(
                         ui,
                         c,
@@ -511,7 +541,9 @@ impl App {
                             fslider(ui, c, &key, label);
                         }
                     }
-                });
+                }) {
+                    opened = Some(Focus::Scope);
+                }
                 section(ui, "Other", false, |ui| {
                     flag(
                         ui,
@@ -521,6 +553,26 @@ impl App {
                     );
                 });
             });
+        // Show the part being edited: opening a section or changing one of its settings moves the preview there.
+        let edited = self
+            .cur
+            .values
+            .iter()
+            .filter(|(k, v)| before.get(*k) != Some(*v))
+            .map(|(k, _)| Focus::of_key(k))
+            .last();
+        match edited.or(opened) {
+            Some(Focus::Scope) => self.view = View::Scope,
+            Some(Focus::Melee) => {
+                self.view = View::Crosshair;
+                self.melee = true;
+            }
+            Some(Focus::Crosshair) => {
+                self.view = View::Crosshair;
+                self.melee = false;
+            }
+            None => {}
+        }
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
@@ -627,7 +679,7 @@ impl App {
             };
             if nothing {
                 let msg = if self.melee {
-                    "Melee crosshair is off in these settings"
+                    "No melee crosshair: it is switched off in these settings"
                 } else {
                     "No crosshair parts are switched on"
                 };
@@ -664,6 +716,15 @@ impl App {
                 let radius = rect.height().min(rect.width()) * 0.42;
                 preview::lens(&p, at, radius);
                 preview::draw_sight(&p, at, &self.cur, self.zoom * 2.0);
+                if !self.cur.flag("GameplayOption.Sights.Enabled") {
+                    p.text(
+                        at,
+                        egui::Align2::CENTER_CENTER,
+                        "Sight settings are off. Tick \"Use my sight settings\" to see them",
+                        egui::FontId::proportional(15.0),
+                        Color32::from_rgba_unmultiplied(200, 200, 200, 210),
+                    );
+                }
             }
         }
         ui.label(RichText::new("1× is roughly real size at 1080p. Exact in-game sizing isn't published, so treat the preview as a close guide.").weak().small());
@@ -690,10 +751,13 @@ impl eframe::App for App {
 
 // ── small editor widgets ────────────────────────────────────────────────────
 
-fn section(ui: &mut Ui, title: &str, open: bool, body: impl FnOnce(&mut Ui)) {
+/// A collapsing section; true when its header was clicked this frame.
+fn section(ui: &mut Ui, title: &str, open: bool, body: impl FnOnce(&mut Ui)) -> bool {
     egui::CollapsingHeader::new(RichText::new(title).strong())
         .default_open(open)
-        .show(ui, body);
+        .show(ui, body)
+        .header_response
+        .clicked()
 }
 
 fn fslider(ui: &mut Ui, c: &mut Crosshair, key: &str, label: &str) {
@@ -762,4 +826,35 @@ fn piece(ui: &mut Ui, c: &mut Crosshair, base: &str, shapes: &[&str], radius: bo
         fslider(ui, c, &k("Outline.Opacity"), "Opacity");
         fslider(ui, c, &k("Outline.Thickness"), "Thickness");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_follows_the_edited_setting() {
+        assert_eq!(Focus::of_key("GameplayOption.Sights.ReticleSize"), Focus::Scope);
+        assert_eq!(
+            Focus::of_key("GameplayOption.Sights.ReticleShape.Circle.Gap"),
+            Focus::Scope
+        );
+        assert_eq!(Focus::of_key("GameplayOption.Crosshair.MeleeLook"), Focus::Melee);
+        assert_eq!(
+            Focus::of_key("GameplayOption.Crosshair.MeleeCenter.Radius"),
+            Focus::Melee
+        );
+        assert_eq!(
+            Focus::of_key("GameplayOption.Crosshair.MeleeInWorldCrosshair"),
+            Focus::Melee
+        );
+        assert_eq!(
+            Focus::of_key("GameplayOption.Crosshair.Center.Radius"),
+            Focus::Crosshair
+        );
+        assert_eq!(
+            Focus::of_key("GameplayOption.Crosshair.InWorldCrosshair"),
+            Focus::Crosshair
+        );
+    }
 }
